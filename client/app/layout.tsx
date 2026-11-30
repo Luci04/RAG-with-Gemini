@@ -1,6 +1,7 @@
 import type { Metadata } from 'next'
 import { ClerkProvider, Show, SignInButton, SignUpButton, UserButton } from '@clerk/nextjs'
 import { Geist, Geist_Mono } from 'next/font/google'
+import Link from 'next/link'
 import { Suspense } from 'react'
 import './globals.css'
 
@@ -53,7 +54,21 @@ export default function RootLayout({
             </Show>
 
             <Show when="signed-in">
-              <header className="flex h-16 shrink-0 items-center justify-end gap-4 p-4">
+              <header className="flex h-16 shrink-0 items-center justify-between gap-4 border-b border-gray-200 px-4 dark:border-gray-800">
+                <nav className="flex items-center gap-1 text-sm">
+                  <Link
+                    href="/"
+                    className="rounded-full px-3 py-1.5 font-medium text-gray-600 hover:bg-gray-100 dark:text-gray-300 dark:hover:bg-gray-900"
+                  >
+                    Chat
+                  </Link>
+                  <Link
+                    href="/explain"
+                    className="rounded-full px-3 py-1.5 font-medium text-gray-600 hover:bg-gray-100 dark:text-gray-300 dark:hover:bg-gray-900"
+                  >
+                    Explain
+                  </Link>
+                </nav>
                 <UserButton />
               </header>
               <main className="min-h-0 flex-1 overflow-hidden">{children}</main>

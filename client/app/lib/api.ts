@@ -101,6 +101,66 @@ export function deleteChat(token: string, id: string): Promise<{ ok: boolean }> 
   return authFetch(`/chats/${id}`, token, { method: "DELETE" })
 }
 
+export type ExplainHit = {
+  rank: number
+  id: string
+  score: number
+  content: string
+  metadata: {
+    type?: string
+    originalname?: string
+    filename?: string
+    source?: string
+    page?: number
+  }
+}
+
+export type ExplainRow = {
+  rank: number
+  id: string
+  content: string
+  metadata: ExplainHit["metadata"]
+  vectorRank: number | null
+  vectorScore: number | null
+  bm25Rank: number | null
+  bm25Score: number | null
+  vectorPart: number
+  bm25Part: number
+  score: number
+}
+
+export type CrossEncoderHit = {
+  rank: number
+  id: string
+  content: string
+  metadata: ExplainHit["metadata"]
+  score: number
+  rrfRank: number | null
+  vectorRank: number | null
+  bm25Rank: number | null
+}
+
+export type ExplainResult = {
+  question: string
+  rrfK: number
+  model?: string
+  prefetchLimit: number
+  vector: ExplainHit[]
+  bm25: ExplainHit[]
+  rerank: ExplainRow[]
+  crossEncoder: CrossEncoderHit[]
+  final: CrossEncoderHit[]
+}
+
+export async function explainQuery(token: string, question: string): Promise<ExplainResult> {
+  const res = await fetch(`${API_URL}/explain?q=${encodeURIComponent(question)}`, {
+    headers: { Authorization: `Bearer ${token}` },
+  })
+  const data = await res.json()
+  if (!res.ok) throw new Error(data.error || "Explain failed")
+  return data as ExplainResult
+}
+
 export async function searchPdf(token: string, question: string) {
   const res = await fetch(`${API_URL}/search?q=${encodeURIComponent(question)}`, {
     headers: { Authorization: `Bearer ${token}` },
