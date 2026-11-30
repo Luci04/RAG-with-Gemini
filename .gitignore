@@ -1,5 +1,7 @@
 # dependencies
 node_modules/
+bge-reranker/venv/
+__pycache__/
 
 # env / secrets
 .env

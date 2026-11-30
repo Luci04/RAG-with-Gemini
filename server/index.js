@@ -11,6 +11,8 @@ import { GoogleGenerativeAI, TaskType } from "@google/generative-ai"
 import { QdrantVectorStore } from "@langchain/qdrant"
 import { connectDB } from "./db.js"
 import chatsRouter from "./routes/chats.js"
+import { ensureBm25Index, explainSearch, hybridSearch } from "./bm25.js"
+import { crossEncode } from "./rerank.js"
 
 await connectDB()
 
@@ -36,6 +38,8 @@ const vectorStore = await QdrantVectorStore.fromExistingCollection(embeddings, {
   url: QDRANT_URL,
   collectionName: COLLECTION,
 })
+
+await ensureBm25Index(vectorStore.client, COLLECTION)
 
 function makeStorage(subdir) {
   return multer.diskStorage({
@@ -109,12 +113,19 @@ function assertOwnedUpload(userId, rawPath, roots) {
 }
 
 async function searchUserDocs(query, userId, k = 4) {
-  // Strict tenant isolation: only chunks tagged with this userId
-  const docs = await vectorStore.similaritySearch(query, k, {
-    must: [{ key: "metadata.userId", match: { value: userId } }],
+  // Strict tenant isolation: only chunks tagged with this userId.
+  // Vector and BM25 find candidates. RRF merges them. The cross-encoder
+  // reads the question with each candidate and keeps the best k.
+  const vector = await embeddings.embedQuery(query)
+  const candidates = await hybridSearch(vectorStore.client, COLLECTION, {
+    vector,
+    text: query,
+    userId,
+    k: Math.max(k * 5, 20),
   })
+  const docs = await crossEncode(query, candidates, k)
 
-  if (docs.length > 0) return { docs, mode: "userId" }
+  if (docs.length > 0) return { docs, mode: "hybrid+rerank" }
   return { docs: [], mode: "none" }
 }
 
@@ -151,6 +162,32 @@ function mapSources(docs) {
     metadata: d.metadata,
   }))
 }
+
+app.get("/explain", requireUser, async (req, res) => {
+  try {
+    const { userId } = getAuth(req)
+    const query = String(req.query.q || "").trim()
+    if (!query) {
+      return res.status(400).json({ error: "Missing query parameter q" })
+    }
+
+    const vector = await embeddings.embedQuery(query)
+    const explanation = await explainSearch(vectorStore.client, COLLECTION, {
+      vector,
+      text: query,
+      userId,
+      k: 4,
+    })
+
+    console.log(
+      `[explain] user=${userId} vector=${explanation.vector.length} bm25=${explanation.bm25.length} final=${explanation.final.length} q="${query}"`
+    )
+    res.json(explanation)
+  } catch (err) {
+    console.error(err)
+    res.status(500).json({ error: err.message })
+  }
+})
 
 app.get("/search", requireUser, async (req, res) => {
   try {
