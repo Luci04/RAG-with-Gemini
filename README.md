@@ -2,7 +2,7 @@
 
 Chat with your **PDFs** and **images** using Retrieval-Augmented Generation (RAG).
 
-Upload a document → text is extracted (PDF parse or image OCR) → chunked → embedded with **Gemini** → stored in **Qdrant**. Ask questions in a chat UI; answers are grounded in your files, with clickable source citations. Auth is handled by **Clerk**, chats are saved in **MongoDB**, and heavy work runs in the background via **BullMQ + Valkey/Redis**.
+Upload a document → text is extracted (PDF parse or image OCR) → chunked → embedded with **Gemini** → stored in **Qdrant**. A question is matched by meaning and by words, then a local reranker picks the chunks **Gemini** answers from. Auth is handled by **Clerk**, chats are saved in **MongoDB**, and heavy work runs in the background via **BullMQ + Valkey/Redis**.
 
 ---
 
@@ -12,6 +12,9 @@ Upload a document → text is extracted (PDF parse or image OCR) → chunked →
 - PDF upload + image upload (OCR via Tesseract.js)
 - Async processing queue (BullMQ)
 - Gemini embeddings (`gemini-embedding-001`) + Gemini answers
+- Hybrid retrieval: vector search + BM25, merged with reciprocal rank fusion
+- Local cross-encoder reranker (`BAAI/bge-reranker-v2-m3` via Transformers)
+- Explain page at `/explain?q=` that shows each retrieval stage
 - Per-user isolation (`userId` on vectors and uploads)
 - Chat history in MongoDB
 - Share chats as **read-only** (`isReadable`)
@@ -28,29 +31,35 @@ Upload a document → text is extracted (PDF parse or image OCR) → chunked →
 │  Next.js    │ ───────────────────►  │  Express API     │
 │  (client)   │                       │  :8000           │
 │  Clerk UI   │                       │  /upload /search │
-└─────────────┘                       │  /chats /files   │
+└─────────────┘                       │  /explain /chats │
                                       └────────┬─────────┘
-                                               │ enqueue job
-                                               ▼
-                                      ┌──────────────────┐
-                                      │  BullMQ worker   │
-                                      │  PDF load / OCR  │
-                                      │  chunk + embed   │
-                                      └────────┬─────────┘
-                                               │
-                    ┌──────────────┬───────────┴───────────┐
-                    ▼              ▼                       ▼
-               Valkey/Redis     Qdrant                  MongoDB
-               (queue :6379)    (vectors :6333)         (chats)
+                    │ enqueue upload          │ search
+                    ▼                         ▼
+           ┌──────────────────┐     ┌──────────────────┐
+           │  BullMQ worker   │     │  Local reranker  │
+           │  PDF load / OCR  │     │  :8001           │
+           │  chunk + embed   │     └──────────────────┘
+           └────────┬─────────┘
+                    │
+     ┌──────────────┼──────────────┐
+     ▼              ▼              ▼
+Valkey/Redis     Qdrant         MongoDB
+(queue :6379)    (vectors +     (chats)
+                  BM25 :6333)
 ```
 
 ### Request flow (ask a question)
 
 1. Client sends `GET /search?q=...` with Clerk `Authorization: Bearer <token>`
 2. API verifies the token and gets `userId`
-3. Query is embedded and searched in Qdrant **only for that user’s chunks**
-4. Top chunks are sent to Gemini as context
-5. Answer + sources are returned; client can save them to a chat in MongoDB
+3. The question is embedded and searched in Qdrant **only for that user’s chunks**
+4. BM25 ranks the same chunks by the words in the question
+5. Reciprocal rank fusion merges the two lists into about 20 candidates
+6. The local reranker scores each candidate against the question and keeps the top 4
+7. Those chunks are sent to Gemini as context
+8. Answer + sources are returned; client can save them to a chat in MongoDB
+
+`GET /explain?q=` returns every stage (vector hits, BM25 hits, fusion, reranker scores, and the final 4) for the signed-in user. The page is separate from chat.
 
 ### Upload flow
 
@@ -66,13 +75,19 @@ Upload a document → text is extracted (PDF parse or image OCR) → chunked →
 ```text
 .
 ├── docker-compose.yml      # Valkey (Redis) + Qdrant
+├── bge-reranker/           # Local cross-encoder (Transformers)
+│   ├── app.py
+│   └── run.sh
 ├── client/                 # Next.js frontend (Clerk + chat UI)
 │   ├── app/
+│   │   ├── explain/        # Retrieval preview page
 │   │   ├── components/     # Chat, history, file upload
 │   │   └── lib/api.ts      # API helpers
 │   └── middleware.ts       # Clerk middleware
 └── server/                 # Express API + BullMQ worker
     ├── index.js            # HTTP API
+    ├── bm25.js             # BM25 index + hybrid query
+    ├── rerank.js           # Calls the local reranker
     ├── worker.js           # PDF / image indexing worker
     ├── db.js               # MongoDB connection
     ├── models/Chat.js
@@ -85,6 +100,7 @@ Upload a document → text is extracted (PDF parse or image OCR) → chunked →
 ## Prerequisites
 
 - **Node.js** 20+ (22 recommended)
+- **Python** 3.12 (for the local reranker)
 - **Docker Desktop** (for Valkey + Qdrant)
 - Accounts / keys:
   - [Clerk](https://clerk.com) (publishable + secret keys)
@@ -143,7 +159,23 @@ CLIENT_ORIGIN=http://localhost:3000
 
 > Never commit `.env` files. They are gitignored.
 
-### 4. Run the apps (3 terminals)
+### 4. Start the local reranker
+
+Homebrew Python on macOS can fail to create a virtualenv because it loads the system `libexpat`. `run.sh` points Python at Homebrew’s library before it starts.
+
+```bash
+cd bge-reranker
+export DYLD_LIBRARY_PATH="/opt/homebrew/opt/expat/lib${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
+/opt/homebrew/bin/python3.12 -m venv venv --without-pip
+./venv/bin/python -m ensurepip --upgrade
+./venv/bin/python -m pip install -r requirements.txt
+./run.sh
+# → http://127.0.0.1:8001
+```
+
+The first start downloads `BAAI/bge-reranker-v2-m3`. Later starts load it from the Hugging Face cache. Chat and `/explain` both call this server.
+
+### 5. Run the apps (3 terminals)
 
 **Terminal A — API**
 
@@ -168,7 +200,7 @@ npm run dev
 # → http://localhost:3000
 ```
 
-### 5. Use the app
+### 6. Use the app
 
 1. Open [http://localhost:3000](http://localhost:3000)
 2. Sign up / sign in with Clerk
@@ -176,6 +208,7 @@ npm run dev
 4. Ask questions in the chat panel
 5. Expand **Sources** to open the cited PDF page or image
 6. Optionally toggle **Shared** to copy a read-only chat link (`/?chat=<id>`)
+7. Open [http://localhost:3000/explain?q=your+question](http://localhost:3000/explain?q=your+question) to see vector hits, BM25 hits, fusion, and the local rerank
 
 ---
 
@@ -185,7 +218,8 @@ npm run dev
 |--------|------|------|-------------|
 | `POST` | `/upload/pdf` | Bearer | Upload PDF → queue indexing |
 | `POST` | `/upload/image` | Bearer | Upload image → OCR + index |
-| `GET`  | `/search?q=` | Bearer | RAG Q&A for current user |
+| `GET`  | `/search?q=` | Bearer | Hybrid RAG Q&A for current user |
+| `GET`  | `/explain?q=` | Bearer | Vector, BM25, fusion, and rerank stages |
 | `GET`  | `/files?path=` | Bearer | Download/open owned file |
 | `GET`  | `/chats` | Bearer | List your chats |
 | `POST` | `/chats` | Bearer | Create chat |
@@ -210,7 +244,8 @@ Authorization: Bearer <Clerk session JWT>
 | Backend | Express, Multer, BullMQ |
 | Auth | Clerk (Next.js + `@clerk/express`) |
 | Embeddings / LLM | Google Gemini via LangChain / Generative AI SDK |
-| Vector DB | Qdrant |
+| Vector DB | Qdrant (dense vectors + BM25 text index) |
+| Reranker | Local `BAAI/bge-reranker-v2-m3` (Transformers, port 8001) |
 | Queue | Valkey/Redis + BullMQ |
 | OCR | Tesseract.js |
 | Chat DB | MongoDB (Mongoose) |
@@ -226,6 +261,8 @@ Authorization: Bearer <Clerk session JWT>
 | Docker / `docker` not found | Start Docker Desktop; ensure `~/.docker/bin` is on `PATH` |
 | Mongo connection errors | Allow your IP in Atlas Network Access; check `MONGODB_URI` |
 | Qdrant errors | `docker compose ps` and open http://localhost:6333/dashboard |
+| Search fails with “Local reranker is not running” | Start `bge-reranker/run.sh` and wait until port 8001 answers `/health` |
+| `venv` / `pip` crash on `pyexpat` | Use the `DYLD_LIBRARY_PATH` command in the reranker setup above |
 | OCR weak results | Use sharp, high-contrast images with clear printed text |
 
 ---
