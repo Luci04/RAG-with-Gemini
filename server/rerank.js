@@ -7,7 +7,7 @@ function relevance(score) {
 
 /**
  * Score each candidate against the question with the local
- * BAAI/bge-reranker-v2-m3 Transformers server.
+ * cross-encoder/ms-marco-MiniLM-L-6-v2 Transformers server.
  * Returns the docs sorted by relevance, highest first.
  */
 export async function crossEncode(query, docs, k = docs.length) {
@@ -23,7 +23,9 @@ export async function crossEncode(query, docs, k = docs.length) {
       body: JSON.stringify({ query, texts }),
     })
   } catch {
-    throw new Error("Local reranker is not running. Start it with bge-reranker/run.sh")
+    throw new Error(
+      "Reranker is still starting. Wait until http://127.0.0.1:8001/health responds, then search again."
+    )
   }
 
   const data = await response.json().catch(() => ({}))

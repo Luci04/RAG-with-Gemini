@@ -2,9 +2,51 @@ services:
   valkey:
     image: valkey/valkey
     ports:
-      - 6379:6379
+      - "6379:6379"
 
   qdrant:
     image: qdrant/qdrant
     ports:
-      - 6333:6333
+      - "6333:6333"
+
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY: ${NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY:-pk_test_Y2xlcmsuZXhhbXBsZS5jb20k}
+        CLERK_PUBLISHABLE_KEY: ${CLERK_PUBLISHABLE_KEY:-pk_test_Y2xlcmsuZXhhbXBsZS5jb20k}
+        CLERK_SECRET_KEY: ${CLERK_SECRET_KEY:-sk_test_dockerbuildplaceholder}
+        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:8000}
+        CLIENT_ORIGIN: ${CLIENT_ORIGIN:-http://localhost:3000}
+        GOOGLE_API_KEY: ${GOOGLE_API_KEY:-}
+        MONGODB_URI: ${MONGODB_URI:-}
+    ports:
+      - "3000:3000"
+      - "8000:8000"
+      - "8001:8001"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      QDRANT_URL: http://qdrant:6333
+      REDIS_HOST: valkey
+      REDIS_PORT: "6379"
+      RERANK_URL: http://127.0.0.1:8001/rerank
+      CLIENT_ORIGIN: ${CLIENT_ORIGIN:-http://localhost:3000}
+      CLERK_PUBLISHABLE_KEY: ${CLERK_PUBLISHABLE_KEY:-}
+      CLERK_SECRET_KEY: ${CLERK_SECRET_KEY:-}
+      GOOGLE_API_KEY: ${GOOGLE_API_KEY:-}
+      MONGODB_URI: ${MONGODB_URI:-}
+      HF_HOME: /cache/huggingface
+    volumes:
+      - uploads:/app/server/uploads
+      - huggingface:/cache/huggingface
+    depends_on:
+      - valkey
+      - qdrant
+    restart: unless-stopped
+
+volumes:
+  uploads:
+  huggingface:

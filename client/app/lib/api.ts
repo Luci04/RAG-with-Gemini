@@ -13,11 +13,18 @@ export type ChatSource = {
   }
 }
 
+export type SemanticCacheHit = {
+  hit: boolean
+  similarity?: number
+  matchedQuestion?: string
+}
+
 export type ChatMessage = {
   id: string
   role: "user" | "assistant"
   content: string
   sources?: ChatSource[]
+  cache?: SemanticCacheHit
   createdAt?: string
 }
 
@@ -140,16 +147,33 @@ export type CrossEncoderHit = {
   bm25Rank: number | null
 }
 
+export type ExplainTimings = {
+  embedMs: number
+  cacheLookupMs: number
+  vectorMs: number | null
+  bm25Ms: number | null
+  rrfMs: number | null
+  rerankMs: number | null
+  geminiMs: number | null
+  cacheStoreMs: number | null
+  totalMs: number
+  servedFromCache: boolean
+}
+
 export type ExplainResult = {
   question: string
   rrfK: number
   model?: string
+  llm?: string
+  answer?: string
   prefetchLimit: number
   vector: ExplainHit[]
   bm25: ExplainHit[]
   rerank: ExplainRow[]
   crossEncoder: CrossEncoderHit[]
   final: CrossEncoderHit[]
+  cache?: SemanticCacheHit
+  timings?: ExplainTimings
 }
 
 export async function explainQuery(token: string, question: string): Promise<ExplainResult> {
@@ -167,7 +191,7 @@ export async function searchPdf(token: string, question: string) {
   })
   const data = await res.json()
   if (!res.ok) throw new Error(data.error || "Search failed")
-  return data as { answer: string; sources: ChatSource[] }
+  return data as { answer: string; sources: ChatSource[]; cache?: SemanticCacheHit }
 }
 
 /** Fetch a stored PDF/image with auth and open it (PDFs jump to #page=N). */

@@ -6,6 +6,11 @@ const messageSchema = new mongoose.Schema(
     role: { type: String, enum: ["user", "assistant"], required: true },
     content: { type: String, required: true },
     sources: { type: Array, default: [] },
+    cache: {
+      hit: { type: Boolean },
+      similarity: { type: Number },
+      matchedQuestion: { type: String },
+    },
     createdAt: { type: Date, default: Date.now },
   },
   { _id: false }

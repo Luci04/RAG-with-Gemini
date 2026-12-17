@@ -4,7 +4,14 @@ import { FormEvent, useEffect, useState } from "react"
 import { useAuth } from "@clerk/nextjs"
 import { useRouter, useSearchParams } from "next/navigation"
 import { Loader2, Search } from "lucide-react"
-import { CrossEncoderHit, explainQuery, ExplainHit, ExplainResult, ExplainRow } from "../lib/api"
+import {
+  CrossEncoderHit,
+  explainQuery,
+  ExplainHit,
+  ExplainResult,
+  ExplainRow,
+  ExplainTimings,
+} from "../lib/api"
 
 function sourceName(metadata: ExplainHit["metadata"]) {
   const name = metadata.originalname || metadata.filename || "document"
@@ -18,16 +25,68 @@ function score(value: number | null, digits = 4) {
   return value.toFixed(digits)
 }
 
+function formatMs(value: number | null | undefined) {
+  if (value == null) return "—"
+  if (value < 1000) return `${value} ms`
+  return `${(value / 1000).toFixed(2)} s`
+}
+
+function Duration({ ms }: { ms: number | null | undefined }) {
+  return <span className="shrink-0 font-mono text-xs text-gray-500">{formatMs(ms)}</span>
+}
+
+function TimingBoard({
+  timings,
+  roundTripMs,
+}: {
+  timings?: ExplainTimings
+  roundTripMs: number | null
+}) {
+  const rows: Array<[string, number | null | undefined]> = [
+    ["Embed", timings?.embedMs],
+    ["Cache lookup", timings?.cacheLookupMs],
+    ["Vector", timings?.vectorMs],
+    ["BM25", timings?.bm25Ms],
+    ["RRF", timings?.rrfMs],
+    ["Reranker", timings?.rerankMs],
+    ["Gemini", timings?.geminiMs],
+    ["Cache store", timings?.cacheStoreMs],
+    ["Server total", timings?.totalMs],
+    ["Round trip", roundTripMs],
+  ]
+
+  return (
+    <section className="rounded-2xl border border-gray-200 p-4 dark:border-gray-800">
+      <h2 className="text-sm font-semibold">Response time</h2>
+      <p className="mt-1 text-xs text-gray-500 dark:text-gray-400">
+        {timings?.servedFromCache
+          ? "Embed, cache lookup, server total, and round trip are this request. Vector, BM25, RRF, the reranker, and Gemini are the times from the original run kept in Redis."
+          : "Vector search and BM25 run at the same time, so the server total is less than adding every stage. Round trip includes the network."}
+      </p>
+      <dl className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-5">
+        {rows.map(([label, ms]) => (
+          <div key={label} className="rounded-xl bg-gray-50 px-3 py-2 dark:bg-gray-900">
+            <dt className="text-xs text-gray-500">{label}</dt>
+            <dd className="mt-1 font-mono text-sm font-medium">{formatMs(ms)}</dd>
+          </div>
+        ))}
+      </dl>
+    </section>
+  )
+}
+
 function HitList({
   title,
   subtitle,
   hits,
   tone,
+  durationMs,
 }: {
   title: string
   subtitle: string
   hits: ExplainHit[]
   tone: "vector" | "bm25"
+  durationMs?: number | null
 }) {
   const badge =
     tone === "vector"
@@ -37,7 +96,10 @@ function HitList({
   return (
     <section className="flex min-h-0 flex-col rounded-2xl border border-gray-200 dark:border-gray-800">
       <header className="border-b border-gray-200 px-4 py-3 dark:border-gray-800">
-        <h2 className="text-sm font-semibold">{title}</h2>
+        <div className="flex items-center justify-between gap-3">
+          <h2 className="text-sm font-semibold">{title}</h2>
+          <Duration ms={durationMs} />
+        </div>
         <p className="mt-1 text-xs text-gray-500 dark:text-gray-400">{subtitle}</p>
       </header>
       <ol className="flex flex-col gap-3 overflow-y-auto p-4">
@@ -76,16 +138,28 @@ function FinalCard({ row }: { row: CrossEncoderHit }) {
   )
 }
 
-function RerankTable({ rows, rrfK }: { rows: ExplainRow[]; rrfK: number }) {
+function RerankTable({
+  rows,
+  rrfK,
+  durationMs,
+}: {
+  rows: ExplainRow[]
+  rrfK: number
+  durationMs?: number | null
+}) {
   return (
     <section className="overflow-hidden rounded-2xl border border-gray-200 dark:border-gray-800">
       <header className="border-b border-gray-200 px-4 py-3 dark:border-gray-800">
-        <h2 className="text-sm font-semibold">RRF</h2>
+        <div className="flex items-center justify-between gap-3">
+          <h2 className="text-sm font-semibold">RRF</h2>
+          <Duration ms={durationMs} />
+        </div>
         <p className="mt-1 text-xs text-gray-500 dark:text-gray-400">
-          Rank 1 adds <span className="font-mono">1 / {rrfK}</span>, rank 2 adds{" "}
+          Only the top 5 fused chunks are kept. Rank 1 adds{" "}
+          <span className="font-mono">1 / {rrfK}</span>, rank 2 adds{" "}
           <span className="font-mono">1 / {rrfK + 1}</span>. The formula is{" "}
           <span className="font-mono">1 / ({rrfK} + rank - 1)</span>. A chunk missing from a list
-          adds 0 for that part. The two parts are added.
+          adds 0 for that part. The two parts are added. These 5 go to the reranker.
         </p>
       </header>
       <div className="overflow-x-auto">
@@ -130,6 +204,7 @@ export function ExplainView() {
   const question = (searchParams.get("q") || "").trim()
   const [draft, setDraft] = useState(question)
   const [result, setResult] = useState<ExplainResult | null>(null)
+  const [roundTripMs, setRoundTripMs] = useState<number | null>(null)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
@@ -140,6 +215,7 @@ export function ExplainView() {
   useEffect(() => {
     if (!question) {
       setResult(null)
+      setRoundTripMs(null)
       setError(null)
       return
     }
@@ -152,8 +228,12 @@ export function ExplainView() {
       try {
         const token = await getToken()
         if (!token) throw new Error("Not signed in")
+        const started = performance.now()
         const data = await explainQuery(token, question)
-        if (!cancelled) setResult(data)
+        if (!cancelled) {
+          setRoundTripMs(Math.round(performance.now() - started))
+          setResult(data)
+        }
       } catch (err) {
         if (!cancelled) {
           setResult(null)
@@ -214,7 +294,7 @@ export function ExplainView() {
         {loading && (
           <div className="flex items-center gap-2 text-sm text-gray-500">
             <Loader2 className="h-4 w-4 animate-spin" />
-            Running vector search, BM25, and the local reranker…
+            Running vector search, BM25, the local reranker, and Gemini…
           </div>
         )}
 
@@ -222,26 +302,44 @@ export function ExplainView() {
 
         {result && !loading && (
           <>
+            {result.cache?.hit && (
+              <p className="rounded-2xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-900 dark:border-emerald-900 dark:bg-emerald-950 dark:text-emerald-100">
+                Semantic cache hit
+                {typeof result.cache.similarity === "number"
+                  ? ` (${Math.round(result.cache.similarity * 100)}% similar)`
+                  : ""}
+                {result.cache.matchedQuestion
+                  ? ` to “${result.cache.matchedQuestion}”`
+                  : ""}
+                . Vector, BM25, rerank, and the Gemini answer were reused from Redis.
+              </p>
+            )}
+            <TimingBoard timings={result.timings} roundTripMs={roundTripMs} />
             <div className="grid gap-4 lg:grid-cols-2 lg:items-start">
               <HitList
                 title="Vector search"
                 subtitle="Closest chunks by meaning. The score is cosine similarity."
                 hits={result.vector}
                 tone="vector"
+                durationMs={result.timings?.vectorMs}
               />
               <HitList
                 title="BM25"
-                subtitle="Closest chunks by the words in the question. The score is the BM25 weight."
+                subtitle="Top 5 chunks by the words in the question. The score is the BM25 weight."
                 hits={result.bm25}
                 tone="bm25"
+                durationMs={result.timings?.bm25Ms}
               />
             </div>
 
-            <RerankTable rows={result.rerank} rrfK={result.rrfK} />
+            <RerankTable rows={result.rerank} rrfK={result.rrfK} durationMs={result.timings?.rrfMs} />
 
             <section className="overflow-hidden rounded-2xl border border-gray-200 dark:border-gray-800">
               <header className="border-b border-gray-200 px-4 py-3 dark:border-gray-800">
-                <h2 className="text-sm font-semibold">Local reranker</h2>
+                <div className="flex items-center justify-between gap-3">
+                  <h2 className="text-sm font-semibold">Local reranker</h2>
+                  <Duration ms={result.timings?.rerankMs} />
+                </div>
                 <p className="mt-1 text-xs text-gray-500 dark:text-gray-400">
                   {result.model ?? "BAAI/bge-reranker-v2-m3"} is running on this machine. It reads
                   the question with each RRF candidate and assigns a relevance score. Higher is a
@@ -273,17 +371,30 @@ export function ExplainView() {
             <section>
               <h2 className="text-sm font-semibold">Final result</h2>
               <p className="mt-1 text-xs text-gray-500 dark:text-gray-400">
-                The first {result.final.length} chunks after the cross-encoder. These are the chunks
-                the chat sends to Gemini.
+                Chunks whose relevance score is above 0. Only these are sent to Gemini.
               </p>
               <ol className="mt-3 grid gap-3">
                 {result.final.length === 0 && (
-                  <li className="text-sm text-gray-400">Nothing was retrieved for this question.</li>
+                  <li className="text-sm text-gray-400">
+                    No chunk scored above 0, so nothing was sent to Gemini.
+                  </li>
                 )}
                 {result.final.map((row) => (
                   <FinalCard key={row.id} row={row} />
                 ))}
               </ol>
+              <div className="mt-4 rounded-2xl border border-gray-200 p-4 dark:border-gray-800">
+                <div className="flex items-center justify-between gap-3">
+                  <h3 className="text-sm font-semibold">Gemini response</h3>
+                  <Duration ms={result.timings?.geminiMs} />
+                </div>
+                <p className="mt-1 text-xs text-gray-500 dark:text-gray-400">
+                  {result.llm ?? "Gemini"} answered from the chunks above.
+                </p>
+                <p className="mt-3 whitespace-pre-wrap text-sm leading-relaxed">
+                  {result.answer || "Gemini did not return an answer."}
+                </p>
+              </div>
             </section>
           </>
         )}

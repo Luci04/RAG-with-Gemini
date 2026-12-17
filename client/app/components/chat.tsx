@@ -240,6 +240,7 @@ export function Chat({ chatId, onChatChange, onHistoryRefresh }: Props) {
         role: "assistant",
         content: data.answer ?? "No answer returned.",
         sources: data.sources ?? [],
+        cache: data.cache?.hit ? data.cache : undefined,
       }
 
       setMessages((prev) => [...prev, assistantMessage])
@@ -391,6 +392,17 @@ export function Chat({ chatId, onChatChange, onHistoryRefresh }: Props) {
               }`}
             >
               <p className="whitespace-pre-wrap">{message.content}</p>
+              {message.role === "assistant" && message.cache?.hit && (
+                <p className="mt-2 text-xs text-gray-500 dark:text-gray-400">
+                  From semantic cache
+                  {message.cache.matchedQuestion
+                    ? ` · similar to “${message.cache.matchedQuestion}”`
+                    : ""}
+                  {typeof message.cache.similarity === "number"
+                    ? ` (${Math.round(message.cache.similarity * 100)}%)`
+                    : ""}
+                </p>
+              )}
               {message.role === "assistant" && message.sources && message.sources.length > 0 && (
                 <details className="mt-3 border-t border-gray-200 pt-2 dark:border-gray-700">
                   <summary className="cursor-pointer text-xs font-medium text-gray-500 dark:text-gray-400">

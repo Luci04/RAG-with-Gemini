@@ -145,6 +145,15 @@ router.post("/:id/messages", async (req, res) => {
         role: m.role,
         content: String(m.content),
         sources: Array.isArray(m.sources) ? m.sources : [],
+        ...(m.cache?.hit
+          ? {
+              cache: {
+                hit: true,
+                similarity: Number(m.cache.similarity) || 0,
+                matchedQuestion: String(m.cache.matchedQuestion || ""),
+              },
+            }
+          : {}),
         createdAt: new Date(),
       }))
 

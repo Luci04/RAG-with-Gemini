@@ -1,4 +1,4 @@
-import "dotenv/config"
+import "./load-env.js"
 import express from "express"
 import cors from "cors"
 import fs from "fs"
@@ -13,6 +13,7 @@ import { connectDB } from "./db.js"
 import chatsRouter from "./routes/chats.js"
 import { ensureBm25Index, explainSearch, hybridSearch } from "./bm25.js"
 import { crossEncode } from "./rerank.js"
+import { semanticCache } from "./semantic-cache.js"
 
 await connectDB()
 
@@ -23,8 +24,8 @@ const COLLECTION = "pdf-docs"
 const app = express()
 const pdfQueue = new Queue("pdf-processing", {
   connection: {
-    host: "localhost",
-    port: 6379,
+    host: process.env.REDIS_HOST ?? "localhost",
+    port: Number(process.env.REDIS_PORT ?? 6379),
   },
 })
 
@@ -34,10 +35,19 @@ const embeddings = new GoogleGenerativeAIEmbeddings({
   taskType: TaskType.RETRIEVAL_QUERY,
 })
 
-const vectorStore = await QdrantVectorStore.fromExistingCollection(embeddings, {
+const vectorStore = new QdrantVectorStore(embeddings, {
   url: QDRANT_URL,
   collectionName: COLLECTION,
 })
+const existing = await vectorStore.client.getCollections()
+const collectionReady = (existing.collections ?? []).some((collection) => collection.name === COLLECTION)
+if (!collectionReady) {
+  const probe = await embeddings.embedQuery("dimension probe")
+  await vectorStore.client.createCollection(COLLECTION, {
+    vectors: { size: probe.length, distance: "Cosine" },
+  })
+  console.log(`Created Qdrant collection ${COLLECTION} (${probe.length} dimensions)`)
+}
 
 await ensureBm25Index(vectorStore.client, COLLECTION)
 
@@ -75,13 +85,20 @@ const uploadImage = multer({
   limits: { fileSize: 10 * 1024 * 1024 },
 })
 
-app.use(
-  cors({
-    origin: process.env.CLIENT_ORIGIN ?? "http://localhost:3000",
-    credentials: true,
-    allowedHeaders: ["Authorization", "Content-Type"],
-  })
-)
+const appCors = cors({
+  origin: process.env.CLIENT_ORIGIN ?? "http://localhost:3000",
+  credentials: true,
+  allowedHeaders: ["Authorization", "Content-Type"],
+})
+const extensionCors = cors({
+  origin: true,
+  methods: ["GET", "POST", "OPTIONS"],
+  allowedHeaders: ["Authorization", "Content-Type"],
+})
+app.use((req, res, next) => {
+  if (req.path.startsWith("/extension")) return extensionCors(req, res, next)
+  return appCors(req, res, next)
+})
 app.use(express.json())
 app.use(express.urlencoded({ extended: true }))
 app.use(clerkMiddleware())
@@ -112,18 +129,19 @@ function assertOwnedUpload(userId, rawPath, roots) {
   return null
 }
 
-async function searchUserDocs(query, userId, k = 4) {
+async function searchUserDocs(query, userId, k = 4, vector) {
   // Strict tenant isolation: only chunks tagged with this userId.
   // Vector and BM25 find candidates. RRF merges them. The cross-encoder
   // reads the question with each candidate and keeps the best k.
-  const vector = await embeddings.embedQuery(query)
+  const queryVector = vector ?? (await embeddings.embedQuery(query))
   const candidates = await hybridSearch(vectorStore.client, COLLECTION, {
-    vector,
+    vector: queryVector,
     text: query,
     userId,
-    k: Math.max(k * 5, 20),
+    k,
   })
-  const docs = await crossEncode(query, candidates, k)
+  const ranked = await crossEncode(query, candidates, candidates.length)
+  const docs = ranked.filter((doc) => doc.crossScore > 0).slice(0, k)
 
   if (docs.length > 0) return { docs, mode: "hybrid+rerank" }
   return { docs: [], mode: "none" }
@@ -140,7 +158,8 @@ function buildRagPrompt(query, docs) {
     .map((d, i) => {
       const kind = d.metadata?.type === "image" ? "Image OCR" : "PDF"
       const name = d.metadata?.originalname || d.metadata?.filename || "document"
-      return `[${i + 1}] (${kind}: ${name})\n${d.pageContent}`
+      const excerpt = (d.pageContent || "").slice(0, 500)
+      return `[${i + 1}] (${kind}: ${name})\n${excerpt}`
     })
     .join("\n\n")
 
@@ -163,6 +182,134 @@ function mapSources(docs) {
   }))
 }
 
+const LLM_MODEL = "gemini-3.5-flash-lite"
+
+function cacheMeta(hit, match) {
+  if (!hit) return { hit: false }
+  return {
+    hit: true,
+    similarity: match.similarity,
+    matchedQuestion: match.question,
+  }
+}
+
+function since(started) {
+  return Math.round(performance.now() - started)
+}
+
+async function explainAndAnswer({ query, userId, useCrossEncoder = true }) {
+  const started = performance.now()
+  const owner = userId || "public"
+  const scope = userId ? "explain" : "extension"
+  let mark = performance.now()
+  const vector = await embeddings.embedQuery(query)
+  const embedMs = since(mark)
+
+  mark = performance.now()
+  const match = await semanticCache.lookup({ userId: owner, scope, vector })
+  const cacheLookupMs = since(mark)
+  if (match) {
+    console.log(
+      `[semantic-cache] hit scope=${scope} similarity=${match.similarity.toFixed(3)} q="${query}" matched="${match.question}"`
+    )
+    const stages = match.payload.stageTimings ?? {}
+    return {
+      ...match.payload,
+      cache: cacheMeta(true, match),
+      timings: {
+        embedMs,
+        cacheLookupMs,
+        vectorMs: stages.vectorMs ?? null,
+        bm25Ms: stages.bm25Ms ?? null,
+        rrfMs: stages.rrfMs ?? null,
+        rerankMs: stages.rerankMs ?? null,
+        geminiMs: stages.geminiMs ?? null,
+        cacheStoreMs: null,
+        totalMs: since(started),
+        servedFromCache: true,
+      },
+    }
+  }
+
+  const explanation = await explainSearch(vectorStore.client, COLLECTION, {
+    vector,
+    text: query,
+    userId,
+    k: 4,
+    useCrossEncoder,
+  })
+  const { timings: searchTimings, ...stages } = explanation
+  const docs = stages.final.map((hit) => ({
+    pageContent: hit.content,
+    metadata: hit.metadata,
+  }))
+
+  let answer
+  let geminiMs = 0
+  if (docs.length === 0) {
+    answer = stages.crossEncoder.length
+      ? "No chunk scored above 0, so nothing was sent to Gemini."
+      : userId
+        ? "I couldn't find any indexed documents for your account. Please upload a PDF or image and wait for processing to finish, then try again."
+        : "I couldn't find any indexed documents."
+  } else {
+    const model = genAI.getGenerativeModel({
+      model: LLM_MODEL,
+      generationConfig: { maxOutputTokens: 256, temperature: 0 },
+    })
+    mark = performance.now()
+    const result = await model.generateContent(buildRagPrompt(query, docs))
+    geminiMs = since(mark)
+    answer = result.response.text()
+  }
+
+  const stageTimings = { embedMs, ...searchTimings, geminiMs }
+  const payload = { ...stages, llm: LLM_MODEL, answer, stageTimings }
+  mark = performance.now()
+  await semanticCache.store({
+    userId: owner,
+    scope,
+    question: query,
+    answer,
+    vector,
+    payload,
+  })
+  const cacheStoreMs = since(mark)
+  return {
+    ...payload,
+    cache: cacheMeta(false),
+    timings: {
+      ...stageTimings,
+      cacheLookupMs,
+      cacheStoreMs,
+      totalMs: since(started),
+      servedFromCache: false,
+    },
+  }
+}
+
+async function extensionSearch(req, res) {
+  try {
+    const query = String(req.query.q || req.body?.q || req.body?.query || "").trim()
+    if (!query) {
+      return res.status(400).json({ error: "Missing query. Send ?q= or JSON { \"q\": \"...\" }." })
+    }
+
+    const started = Date.now()
+    const explanation = await explainAndAnswer({ query, useCrossEncoder: false })
+    console.log(
+      `[extension] ${Date.now() - started}ms cache=${explanation.cache?.hit ? "hit" : "miss"} vector=${explanation.vector.length} bm25=${explanation.bm25.length} final=${explanation.final.length} q="${query}"`
+    )
+    res.json(explanation)
+  } catch (err) {
+    console.error(err)
+    res.status(500).json({ error: err.message })
+  }
+}
+
+app.get("/extension/search", extensionSearch)
+app.post("/extension/search", extensionSearch)
+
 app.get("/explain", requireUser, async (req, res) => {
   try {
     const { userId } = getAuth(req)
@@ -171,16 +318,10 @@ app.get("/explain", requireUser, async (req, res) => {
       return res.status(400).json({ error: "Missing query parameter q" })
     }
 
-    const vector = await embeddings.embedQuery(query)
-    const explanation = await explainSearch(vectorStore.client, COLLECTION, {
-      vector,
-      text: query,
-      userId,
-      k: 4,
-    })
+    const explanation = await explainAndAnswer({ query, userId })
 
     console.log(
-      `[explain] user=${userId} vector=${explanation.vector.length} bm25=${explanation.bm25.length} final=${explanation.final.length} q="${query}"`
+      `[explain] user=${userId} cache=${explanation.cache?.hit ? "hit" : "miss"} vector=${explanation.vector.length} bm25=${explanation.bm25.length} final=${explanation.final.length} q="${query}"`
     )
     res.json(explanation)
   } catch (err) {
@@ -197,29 +338,45 @@ app.get("/search", requireUser, async (req, res) => {
       return res.status(400).json({ error: "Missing query parameter q" })
     }
 
-    const { docs, mode } = await searchUserDocs(query, userId, 4)
-    console.log(`[search] user=${userId} mode=${mode} hits=${docs.length} q="${query}"`)
-
-    if (docs.length === 0) {
-      return res.json({
-        answer:
-          "I couldn't find any indexed documents for your account. Please upload a PDF or image and wait for processing to finish, then try again.",
-        userId,
-        sources: [],
-        retrievalMode: mode,
-      })
+    const vector = await embeddings.embedQuery(query)
+    const match = await semanticCache.lookup({ userId, scope: "search", vector })
+    if (match) {
+      console.log(
+        `[semantic-cache] hit scope=search similarity=${match.similarity.toFixed(3)} q="${query}" matched="${match.question}"`
+      )
+      return res.json({ ...match.payload, cache: cacheMeta(true, match) })
     }
 
-    const model = genAI.getGenerativeModel({ model: "gemini-3.1-flash-lite" })
-    const result = await model.generateContent(buildRagPrompt(query, docs))
-    const answer = result.response.text()
+    const { docs, mode } = await searchUserDocs(query, userId, 4, vector)
+    console.log(`[search] user=${userId} cache=miss mode=${mode} hits=${docs.length} q="${query}"`)
 
-    res.json({
+    const answer =
+      docs.length === 0
+        ? "I couldn't find any indexed documents for your account. Please upload a PDF or image and wait for processing to finish, then try again."
+        : (
+            await genAI
+              .getGenerativeModel({
+                model: LLM_MODEL,
+                generationConfig: { maxOutputTokens: 256, temperature: 0 },
+              })
+              .generateContent(buildRagPrompt(query, docs))
+          ).response.text()
+
+    const payload = {
       answer,
       userId,
       retrievalMode: mode,
       sources: mapSources(docs),
+    }
+    await semanticCache.store({
+      userId,
+      scope: "search",
+      question: query,
+      answer,
+      vector,
+      payload,
     })
+    res.json({ ...payload, cache: cacheMeta(false) })
   } catch (err) {
     console.error(err)
     res.status(500).json({ error: err.message })
@@ -242,6 +399,7 @@ app.post("/upload/pdf", requireUser, (req, res) => {
       mimeType: req.file.mimetype,
     })
 
+    await semanticCache.invalidateUser(userId)
     res.json({ message: "PDF uploaded", jobId: job.id, userId, path: req.file.path, type: "pdf" })
   })
 })
@@ -262,6 +420,7 @@ app.post("/upload/image", requireUser, (req, res) => {
       mimeType: req.file.mimetype,
     })
 
+    await semanticCache.invalidateUser(userId)
     res.json({
       message: "Image uploaded — OCR + embedding queued",
       jobId: job.id,
@@ -315,6 +474,7 @@ app.get("/files/pdf", requireUser, (req, res) => {
   res.redirect(307, `/files?path=${encodeURIComponent(String(req.query.path || ""))}`)
 })
 
-app.listen(8000, () => {
-  console.log("Server is running on port 8000")
+const port = Number(process.env.PORT ?? 8000)
+app.listen(port, "0.0.0.0", () => {
+  console.log(`Server is running on port ${port}`)
 })

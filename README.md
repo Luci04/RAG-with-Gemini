@@ -74,9 +74,14 @@ Valkey/Redis     Qdrant         MongoDB
 
 ```text
 .
-├── docker-compose.yml      # Valkey (Redis) + Qdrant
-├── bge-reranker/           # Local cross-encoder (Transformers)
+├── docker-compose.yml      # Valkey, Qdrant, and the app image
+├── Dockerfile              # Node.js API, worker, web app, and Python reranker
+├── docker/entrypoint.sh
+├── .env.example
+├── bge-reranker/           # Cross-encoder (also runnable on the host)
+│   ├── Dockerfile
 │   ├── app.py
+│   ├── requirements.txt
 │   └── run.sh
 ├── client/                 # Next.js frontend (Clerk + chat UI)
 │   ├── app/
@@ -99,67 +104,60 @@ Valkey/Redis     Qdrant         MongoDB
 
 ## Prerequisites
 
-- **Node.js** 20+ (22 recommended)
-- **Python** 3.12 (for the local reranker)
-- **Docker Desktop** (for Valkey + Qdrant)
+- **Docker Desktop**
 - Accounts / keys:
   - [Clerk](https://clerk.com) (publishable + secret keys)
   - [Google AI Studio](https://aistudio.google.com/apikey) (`GOOGLE_API_KEY` for Gemini)
   - [MongoDB Atlas](https://www.mongodb.com/atlas) (or local MongoDB)
 
+Node.js and Python are only needed if you run the apps on the host instead of in Docker.
+
 ---
 
 ## Setup
 
-### 1. Clone and install
-
-```bash
-git clone https://github.com/Luci04/RAG-with-Gemini.git
-cd RAG-with-Gemini
-
-cd client && npm install && cd ..
-cd server && npm install && cd ..
-```
-
-### 2. Start infrastructure
+### 1. Configure environment
 
 From the repo root:
 
 ```bash
-docker compose up -d
+cp .env.example .env
 ```
 
-This starts:
+Fill in Clerk, `GOOGLE_API_KEY`, and `MONGODB_URI`. Do not commit `.env`.
 
-| Service | Port | Purpose          |
-|---------|------|------------------|
-| Valkey  | 6379 | BullMQ broker    |
-| Qdrant  | 6333 | Vector database  |
+`NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY` and `NEXT_PUBLIC_API_URL` are compiled into the web app when the image builds. After you change them, build again.
 
-### 3. Configure environment
+### 2. Start everything
 
-**`client/.env`**
-
-```env
-NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY=pk_test_...
-CLERK_SECRET_KEY=sk_test_...
-NEXT_PUBLIC_API_URL=http://localhost:8000
+```bash
+docker compose up --build -d
 ```
 
-**`server/.env`**
+One app image runs the Next.js UI, the Express API, the BullMQ worker, and the Python reranker (`torch`, `transformers`, `fastapi`, `uvicorn`). Valkey and Qdrant stay as their own containers because they are databases.
 
-```env
-GOOGLE_API_KEY=your_google_ai_studio_key
-CLERK_PUBLISHABLE_KEY=pk_test_...   # same Clerk app as client
-CLERK_SECRET_KEY=sk_test_...
-MONGODB_URI=mongodb+srv://USER:PASS@cluster.mongodb.net/chat-with-pdf?retryWrites=true&w=majority
-QDRANT_URL=http://localhost:6333
-CLIENT_ORIGIN=http://localhost:3000
+| Port | Process |
+|------|---------|
+| 3000 | Web app |
+| 8000 | API |
+| 8001 | Reranker |
+| 6379 | Valkey |
+| 6333 | Qdrant |
+
+The first start downloads `BAAI/bge-reranker-v2-m3` into a Docker volume. Wait until http://127.0.0.1:8001/health answers, then open http://localhost:3000.
+
+On a fresh Qdrant volume the API creates the `pdf-docs` collection. That call uses `GOOGLE_API_KEY`.
+
+### 3. Run on the host instead
+
+Stop the app container first so ports 3000, 8000, and 8001 are free (`docker compose stop app`). You can leave Valkey and Qdrant running.
+
+```bash
+cd client && npm install && cd ..
+cd server && npm install && cd ..
 ```
 
-> Never commit `.env` files. They are gitignored.
-
-### 4. Start the local reranker
+Put the same keys in `client/.env` and `server/.env`. For host processes, `QDRANT_URL` is `http://localhost:6333`. Leave `REDIS_HOST` unset.
 
 Homebrew Python on macOS can fail to create a virtualenv because it loads the system `libexpat`. `run.sh` points Python at Homebrew’s library before it starts.
 
@@ -170,37 +168,11 @@ export DYLD_LIBRARY_PATH="/opt/homebrew/opt/expat/lib${DYLD_LIBRARY_PATH:+:$DYLD
 ./venv/bin/python -m ensurepip --upgrade
 ./venv/bin/python -m pip install -r requirements.txt
 ./run.sh
-# → http://127.0.0.1:8001
 ```
 
-The first start downloads `BAAI/bge-reranker-v2-m3`. Later starts load it from the Hugging Face cache. Chat and `/explain` both call this server.
+Then, in three terminals: `cd server && npm run dev`, `cd server && npm run worker`, and `cd client && npm run dev`.
 
-### 5. Run the apps (3 terminals)
-
-**Terminal A — API**
-
-```bash
-cd server
-npm run dev
-# → http://localhost:8000
-```
-
-**Terminal B — Worker** (required for indexing uploads)
-
-```bash
-cd server
-npm run worker
-```
-
-**Terminal C — Frontend**
-
-```bash
-cd client
-npm run dev
-# → http://localhost:3000
-```
-
-### 6. Use the app
+### 4. Use the app
 
 1. Open [http://localhost:3000](http://localhost:3000)
 2. Sign up / sign in with Clerk
@@ -219,7 +191,8 @@ npm run dev
 | `POST` | `/upload/pdf` | Bearer | Upload PDF → queue indexing |
 | `POST` | `/upload/image` | Bearer | Upload image → OCR + index |
 | `GET`  | `/search?q=` | Bearer | Hybrid RAG Q&A for current user |
-| `GET`  | `/explain?q=` | Bearer | Vector, BM25, fusion, and rerank stages |
+| `GET`  | `/explain?q=` | Bearer | Vector, BM25, fusion, rerank, and the Gemini answer |
+| `GET`, `POST` | `/extension/search` | None | Same stages across every indexed document, then the Gemini answer |
 | `GET`  | `/files?path=` | Bearer | Download/open owned file |
 | `GET`  | `/chats` | Bearer | List your chats |
 | `POST` | `/chats` | Bearer | Create chat |
@@ -261,7 +234,8 @@ Authorization: Bearer <Clerk session JWT>
 | Docker / `docker` not found | Start Docker Desktop; ensure `~/.docker/bin` is on `PATH` |
 | Mongo connection errors | Allow your IP in Atlas Network Access; check `MONGODB_URI` |
 | Qdrant errors | `docker compose ps` and open http://localhost:6333/dashboard |
-| Search fails with “Local reranker is not running” | Start `bge-reranker/run.sh` and wait until port 8001 answers `/health` |
+| Search fails with “Local reranker is not running” | Wait until http://127.0.0.1:8001/health answers. The first start is still downloading the model |
+| App container restarts immediately | Fill in `.env` (`MONGODB_URI`, Clerk, `GOOGLE_API_KEY`) and run `docker compose up --build -d` |
 | `venv` / `pip` crash on `pyexpat` | Use the `DYLD_LIBRARY_PATH` command in the reranker setup above |
 | OCR weak results | Use sharp, high-contrast images with clear printed text |
 

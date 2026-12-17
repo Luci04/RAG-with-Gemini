@@ -1,4 +1,4 @@
-import "dotenv/config"
+import "./load-env.js"
 import fs from "fs"
 import { Worker } from "bullmq"
 import { Document } from "@langchain/core/documents"
@@ -155,7 +155,10 @@ const worker = new Worker(
   },
   {
     concurrency: 1,
-    connection: { host: "localhost", port: 6379 },
+    connection: {
+      host: process.env.REDIS_HOST ?? "localhost",
+      port: Number(process.env.REDIS_PORT ?? 6379),
+    },
   }
 )
 

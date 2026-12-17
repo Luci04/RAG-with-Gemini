@@ -3,11 +3,17 @@ import { crossEncode } from "./rerank.js"
 const CONTENT_FIELD = "content"
 // Qdrant reciprocal rank fusion uses k = 2 unless a query overrides it.
 const RRF_K = 2
+const BM25_LIMIT = 5
+const RRF_LIMIT = 5
 
 function userFilter(userId) {
   return {
     must: [{ key: "metadata.userId", match: { value: userId } }],
   }
+}
+
+function scopedFilter(userId) {
+  return userId ? userFilter(userId) : undefined
 }
 
 function scoringEnabled(field) {
@@ -41,21 +47,21 @@ export async function ensureBm25Index(client, collection) {
  */
 export async function hybridSearch(client, collection, { vector, text, userId, k = 4 }) {
   const filter = userFilter(userId)
-  const prefetchLimit = Math.max(k * 5, 20)
+  const vectorLimit = Math.max(k * 5, 20)
 
   const result = await client.query(collection, {
     prefetch: [
-      { query: vector, filter, limit: prefetchLimit },
+      { query: vector, filter, limit: vectorLimit },
       {
         query: { text },
         using: CONTENT_FIELD,
         filter,
-        limit: prefetchLimit,
+        limit: BM25_LIMIT,
       },
     ],
     query: { fusion: "rrf" },
     filter,
-    limit: k,
+    limit: RRF_LIMIT,
     with_payload: [CONTENT_FIELD, "metadata"],
   })
 
@@ -78,6 +84,7 @@ function toHit(point, rank) {
       filename: metadata.filename,
       source: metadata.source,
       page: metadata.loc?.pageNumber,
+      userId: metadata.userId,
     },
   }
 }
@@ -86,24 +93,37 @@ function toHit(point, rank) {
  * Run vector search and BM25 separately, then rerank with the same
  * reciprocal rank fusion the chat search uses. Returns every stage.
  */
-export async function explainSearch(client, collection, { vector, text, userId, k = 4 }) {
-  const filter = userFilter(userId)
-  const prefetchLimit = Math.max(k * 5, 20)
+export async function explainSearch(client, collection, { vector, text, userId, k = 4, useCrossEncoder = true }) {
+  const filter = scopedFilter(userId)
+  const vectorLimit = Math.max(k * 5, 20)
+  const filterArgs = filter ? { filter } : {}
 
+  let vectorMs = 0
+  let bm25Ms = 0
   const [vectorResult, bm25Result] = await Promise.all([
-    client.query(collection, {
-      query: vector,
-      filter,
-      limit: prefetchLimit,
-      with_payload: [CONTENT_FIELD, "metadata"],
-    }),
-    client.query(collection, {
-      query: { text },
-      using: CONTENT_FIELD,
-      filter,
-      limit: prefetchLimit,
-      with_payload: [CONTENT_FIELD, "metadata"],
-    }),
+    (async () => {
+      const started = performance.now()
+      const result = await client.query(collection, {
+        query: vector,
+        ...filterArgs,
+        limit: vectorLimit,
+        with_payload: [CONTENT_FIELD, "metadata"],
+      })
+      vectorMs = Math.round(performance.now() - started)
+      return result
+    })(),
+    (async () => {
+      const started = performance.now()
+      const result = await client.query(collection, {
+        query: { text },
+        using: CONTENT_FIELD,
+        ...filterArgs,
+        limit: BM25_LIMIT,
+        with_payload: [CONTENT_FIELD, "metadata"],
+      })
+      bm25Ms = Math.round(performance.now() - started)
+      return result
+    })(),
   ])
 
   const vectorHits = (vectorResult.points ?? []).map((point, index) => toHit(point, index + 1))
@@ -139,6 +159,7 @@ export async function explainSearch(client, collection, { vector, text, userId, 
     }
   }
 
+  const rrfStarted = performance.now()
   const rerank = [...rows.values()]
     .map((row) => {
       // Qdrant treats rank 1 as position 0: 1 / (k + rank - 1).
@@ -147,29 +168,48 @@ export async function explainSearch(client, collection, { vector, text, userId, 
       return { ...row, vectorPart, bm25Part, score: vectorPart + bm25Part }
     })
     .sort((a, b) => b.score - a.score)
+    .slice(0, RRF_LIMIT)
     .map((row, index) => ({ ...row, rank: index + 1 }))
+  const rrfMs = Math.round(performance.now() - rrfStarted)
 
-  const pool = rerank.slice(0, Math.max(k * 5, 20))
-  const crossEncoder = (await crossEncode(text, pool, pool.length)).map((doc) => ({
-    rank: doc.crossRank,
-    id: doc.id,
-    content: doc.content,
-    metadata: doc.metadata,
-    score: doc.crossScore,
-    rrfRank: doc.rank,
-    vectorRank: doc.vectorRank,
-    bm25Rank: doc.bm25Rank,
-  }))
+  const rerankStarted = performance.now()
+  const crossEncoder = useCrossEncoder
+    ? (await crossEncode(text, rerank, rerank.length)).map((doc) => ({
+        rank: doc.crossRank,
+        id: doc.id,
+        content: doc.content,
+        metadata: doc.metadata,
+        score: doc.crossScore,
+        rrfRank: doc.rank,
+        vectorRank: doc.vectorRank,
+        bm25Rank: doc.bm25Rank,
+      }))
+    : []
+  const rerankMs = useCrossEncoder ? Math.round(performance.now() - rerankStarted) : 0
+
+  const final = (useCrossEncoder ? crossEncoder : rerank.slice(0, k).map((row, index) => ({
+    rank: index + 1,
+    id: row.id,
+    content: row.content,
+    metadata: row.metadata,
+    score: row.score,
+    rrfRank: row.rank,
+    vectorRank: row.vectorRank,
+    bm25Rank: row.bm25Rank,
+  }))).filter((hit) => hit.score > 0).slice(0, k)
 
   return {
     question: text,
     rrfK: RRF_K,
-    model: "BAAI/bge-reranker-v2-m3",
-    prefetchLimit,
+    model: "cross-encoder/ms-marco-MiniLM-L-6-v2",
+    prefetchLimit: vectorLimit,
+    bm25Limit: BM25_LIMIT,
+    rrfLimit: RRF_LIMIT,
     vector: vectorHits,
     bm25: bm25Hits,
     rerank,
     crossEncoder,
-    final: crossEncoder.slice(0, k),
+    final,
+    timings: { vectorMs, bm25Ms, rrfMs, rerankMs },
   }
 }

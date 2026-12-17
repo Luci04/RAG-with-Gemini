@@ -3,8 +3,11 @@
   "version": "0.1.0",
   "private": true,
   "scripts": {
+    "predev": "node ./link-root-env.mjs",
     "dev": "next dev",
+    "prebuild": "node ./link-root-env.mjs",
     "build": "next build",
+    "prestart": "node ./link-root-env.mjs",
     "start": "next start",
     "lint": "eslint"
   },
