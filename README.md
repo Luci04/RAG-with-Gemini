@@ -2,7 +2,7 @@
 
 Chat with your **PDFs** and **images** using Retrieval-Augmented Generation (RAG).
 
-Upload a document → text is extracted (PDF parse or image OCR) → chunked → embedded with **Gemini** → stored in **Qdrant**. A question is matched by meaning and by words, then a local reranker picks the chunks **Gemini** answers from. Auth is handled by **Clerk**, chats are saved in **MongoDB**, and heavy work runs in the background via **BullMQ + Valkey/Redis**.
+Upload a document → text is extracted (PDF parse or image OCR) → chunked → embedded with **Gemini** → stored in **Qdrant**. A question is matched by meaning and by words, then a local reranker picks the chunks **Gemini** answers from. Similar questions reuse that answer from a **Redis** semantic cache. Auth is handled by **Clerk**, chats are saved in **MongoDB**, and heavy work runs in the background via **BullMQ + Valkey/Redis**.
 
 ---
 
@@ -13,8 +13,9 @@ Upload a document → text is extracted (PDF parse or image OCR) → chunked →
 - Async processing queue (BullMQ)
 - Gemini embeddings (`gemini-embedding-001`) + Gemini answers
 - Hybrid retrieval: vector search + BM25, merged with reciprocal rank fusion
-- Local cross-encoder reranker (`BAAI/bge-reranker-v2-m3` via Transformers)
-- Explain page at `/explain?q=` that shows each retrieval stage
+- Local cross-encoder reranker (`cross-encoder/ms-marco-MiniLM-L-6-v2`, about 80 MB). Replacing the 2.3 GB `BAAI/bge-reranker-v2-m3` model cut rerank time by about **90%** on an 8 GB Mac (about 25 seconds down to under a second), because the large weights were being paged out of memory
+- Redis semantic cache for repeated or similar questions
+- Explain page at `/explain?q=` that shows each retrieval stage and how long it took
 - Per-user isolation (`userId` on vectors and uploads)
 - Chat history in MongoDB
 - Share chats as **read-only** (`isReadable`)
@@ -54,12 +55,13 @@ Valkey/Redis     Qdrant         MongoDB
 2. API verifies the token and gets `userId`
 3. The question is embedded and searched in Qdrant **only for that user’s chunks**
 4. BM25 ranks the same chunks by the words in the question
-5. Reciprocal rank fusion merges the two lists into about 20 candidates
-6. The local reranker scores each candidate against the question and keeps the top 4
+5. Reciprocal rank fusion merges the two lists and keeps the top 5
+6. The local reranker scores those candidates against the question. Chunks scored above 0 are kept (up to 4)
 7. Those chunks are sent to Gemini as context
-8. Answer + sources are returned; client can save them to a chat in MongoDB
+8. The question and answer are stored in Redis. A later question with a very similar embedding returns the cached answer
+9. Answer + sources are returned; client can save them to a chat in MongoDB
 
-`GET /explain?q=` returns every stage (vector hits, BM25 hits, fusion, reranker scores, and the final 4) for the signed-in user. The page is separate from chat.
+`GET /explain?q=` returns every stage (vector hits, BM25 hits, fusion, reranker scores, the chunks sent to Gemini, and the time each stage took) for the signed-in user. The page is separate from chat.
 
 ### Upload flow
 
@@ -93,6 +95,8 @@ Valkey/Redis     Qdrant         MongoDB
     ├── index.js            # HTTP API
     ├── bm25.js             # BM25 index + hybrid query
     ├── rerank.js           # Calls the local reranker
+    ├── semantic-cache.js   # Redis cache of similar questions and answers
+    ├── load-env.js         # Loads the repo-root .env
     ├── worker.js           # PDF / image indexing worker
     ├── db.js               # MongoDB connection
     ├── models/Chat.js
@@ -144,7 +148,7 @@ One app image runs the Next.js UI, the Express API, the BullMQ worker, and the P
 | 6379 | Valkey |
 | 6333 | Qdrant |
 
-The first start downloads `BAAI/bge-reranker-v2-m3` into a Docker volume. Wait until http://127.0.0.1:8001/health answers, then open http://localhost:3000.
+The first start downloads `cross-encoder/ms-marco-MiniLM-L-6-v2` into a Docker volume. Wait until http://127.0.0.1:8001/health answers, then open http://localhost:3000.
 
 On a fresh Qdrant volume the API creates the `pdf-docs` collection. That call uses `GOOGLE_API_KEY`.
 
@@ -157,7 +161,7 @@ cd client && npm install && cd ..
 cd server && npm install && cd ..
 ```
 
-Put the same keys in `client/.env` and `server/.env`. For host processes, `QDRANT_URL` is `http://localhost:6333`. Leave `REDIS_HOST` unset.
+The API and the Next.js app both read the repo-root `.env`. `npm run dev` in `client/` links `client/.env` to that file. For host processes, `QDRANT_URL` is `http://localhost:6333`. Leave `REDIS_HOST` unset.
 
 Homebrew Python on macOS can fail to create a virtualenv because it loads the system `libexpat`. `run.sh` points Python at Homebrew’s library before it starts.
 
@@ -180,7 +184,7 @@ Then, in three terminals: `cd server && npm run dev`, `cd server && npm run work
 4. Ask questions in the chat panel
 5. Expand **Sources** to open the cited PDF page or image
 6. Optionally toggle **Shared** to copy a read-only chat link (`/?chat=<id>`)
-7. Open [http://localhost:3000/explain?q=your+question](http://localhost:3000/explain?q=your+question) to see vector hits, BM25 hits, fusion, and the local rerank
+7. Open [http://localhost:3000/explain?q=your+question](http://localhost:3000/explain?q=your+question) to see vector hits, BM25 hits, fusion, the local rerank, and how long each stage took
 
 ---
 
@@ -218,7 +222,8 @@ Authorization: Bearer <Clerk session JWT>
 | Auth | Clerk (Next.js + `@clerk/express`) |
 | Embeddings / LLM | Google Gemini via LangChain / Generative AI SDK |
 | Vector DB | Qdrant (dense vectors + BM25 text index) |
-| Reranker | Local `BAAI/bge-reranker-v2-m3` (Transformers, port 8001) |
+| Reranker | Local `cross-encoder/ms-marco-MiniLM-L-6-v2` (Transformers, port 8001). About 90% faster than `BAAI/bge-reranker-v2-m3` on an 8 GB Mac |
+| Cache | Redis semantic cache of question embeddings and answers |
 | Queue | Valkey/Redis + BullMQ |
 | OCR | Tesseract.js |
 | Chat DB | MongoDB (Mongoose) |
@@ -234,7 +239,8 @@ Authorization: Bearer <Clerk session JWT>
 | Docker / `docker` not found | Start Docker Desktop; ensure `~/.docker/bin` is on `PATH` |
 | Mongo connection errors | Allow your IP in Atlas Network Access; check `MONGODB_URI` |
 | Qdrant errors | `docker compose ps` and open http://localhost:6333/dashboard |
-| Search fails with “Local reranker is not running” | Wait until http://127.0.0.1:8001/health answers. The first start is still downloading the model |
+| Search fails because the reranker is not running | Wait until http://127.0.0.1:8001/health answers. The first start is still downloading `cross-encoder/ms-marco-MiniLM-L-6-v2` |
+| Reranker takes tens of seconds | Use `cross-encoder/ms-marco-MiniLM-L-6-v2`. The previous 2.3 GB model was paged off an 8 GB Mac and the next score waited about 25 seconds to load it back |
 | App container restarts immediately | Fill in `.env` (`MONGODB_URI`, Clerk, `GOOGLE_API_KEY`) and run `docker compose up --build -d` |
 | `venv` / `pip` crash on `pyexpat` | Use the `DYLD_LIBRARY_PATH` command in the reranker setup above |
 | OCR weak results | Use sharp, high-contrast images with clear printed text |
